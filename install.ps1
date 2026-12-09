@@ -196,22 +196,44 @@ if (-not $ExtractedExe) {
     exit 1
 }
 
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$ExePath = Join-Path $InstallDir "$BinName.exe"
-Copy-Item $ExtractedExe.FullName $ExePath -Force
-Remove-Item $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
-
-# ── 9. Add to user PATH if not present ──────────────────────────────────────
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($UserPath -notlike "*$InstallDir*") {
-    [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
-    Write-Step "Added $InstallDir to user PATH."
-    Write-Step "Restart your terminal to use '$BinName'."
-} else {
-    Write-Step "$InstallDir is already in user PATH."
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
+try {
+    New-Item -ItemType Directory -Force -Path $InstallDir -ErrorAction Stop | Out-Null
+    $ExePath = Join-Path $InstallDir "$BinName.exe"
+    & $ExtractedExe.FullName --version
+    if ($LASTEXITCODE -ne 0) { throw "Downloaded binary failed its version check." }
+    Copy-Item -LiteralPath $ExtractedExe.FullName -Destination $ExePath -Force -ErrorAction Stop
 }
-
-Write-Step "Installed successfully: $ExePath"
-$env:Path += ";$InstallDir"
+catch {
+    Write-Err $_.Exception.Message
+    exit 1
+}
+finally {
+    Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 & $ExePath --version
-exit 0
+if ($LASTEXITCODE -ne 0) { exit 1 }
+
+# Match complete PATH entries and prefer this installation over user-level shims.
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$Entries = @($UserPath -split ';' | Where-Object {
+    $_ -and [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/') -ine $InstallDir.TrimEnd('\', '/')
+})
+[Environment]::SetEnvironmentVariable("Path", (@($InstallDir) + $Entries -join ';'), "User")
+$env:Path = "$InstallDir;$env:Path"
+foreach ($scope in @("Machine", "User")) {
+    $SearchPath = [Environment]::GetEnvironmentVariable("Path", $scope)
+    foreach ($entry in ($SearchPath -split ';')) {
+        if (-not $entry) { continue }
+        $Directory = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+        if ($Directory.TrimEnd('\', '/') -ieq $InstallDir.TrimEnd('\', '/')) { break }
+        foreach ($Name in @("delta-cli.exe", "delta-cli.com", "delta-cli.cmd", "delta-cli.bat", "delta-cli.ps1")) {
+            $Candidate = Join-Path $Directory $Name
+            if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
+                Write-Warning "A higher-priority command may shadow delta-cli: $Candidate"
+            }
+        }
+    }
+}
+Write-Host "[delta-cli] Restart open terminals and IDEs to pick up user PATH changes."
+Write-Step "Installed successfully: $ExePath"
