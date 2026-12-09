@@ -47,6 +47,8 @@ delta-cli upgrade --skills-only
 
 Upgrading the CLI pulls the latest version via `npm install -g @delta-agentcloud/cli@latest`; upgrading Skills reinstalls AI Skills via `npx skills add`.
 
+On Windows, a native EXE install can be updated with `delta-cli upgrade --cli-only`, which verifies and replaces the EXE from GitHub Releases without Node.js. npm installs update the CLI through npm. Upgrading AI Skills requires Node.js and npm.
+
 ### Option 2: Download the binary directly
 
 Download the archive for your platform from [GitHub Releases](https://github.com/delta-agentcloud/delta-cli/releases) (below, `latest` points to the newest version):
@@ -79,6 +81,10 @@ The install script **auto-detects the environment**:
 - **npm present** → installs the `@delta-agentcloud/cli` npm package from the official npm registry
 - **no npm** → downloads the binary directly (PowerShell + curl on Windows; bash + curl + tar on macOS/Linux, both built in), **no Node.js/npm required**
 
+On Windows it installs the native EXE to `%LOCALAPPDATA%\Programs\delta-cli` and updates the user PATH, with no npm required. After installing, reopen the terminal or IDE and run `delta-cli --version` in PowerShell, CMD, or Git Bash. If an older install still takes precedence, use `where.exe delta-cli` to see the resolved path and adjust the corresponding PATH entry.
+
+On macOS and Linux it prefers npm (using the official npm registry), and downloads the binary directly when npm is unavailable.
+
 ```bash
 # Linux / macOS
 curl -L https://raw.githubusercontent.com/delta-agentcloud/delta-cli/main/install.sh | bash
@@ -94,6 +100,16 @@ The script downloads the binary directly from GitHub Releases and verifies the S
 ```bash
 npm install -g @delta-agentcloud/cli
 ```
+
+> **npm install-script note**: if you see an `allow-scripts` warning during the global install, or the binary is missing afterward, do either:
+>
+> 1. Approve this package's install script for this global install only:
+>
+>    ```bash
+>    npm install -g @delta-agentcloud/cli --allow-scripts=@delta-agentcloud/cli
+>    ```
+>
+> 2. Run `delta-cli` once — the first invocation installs the binary automatically.
 
 `postinstall` downloads the binary for the current platform:
 
