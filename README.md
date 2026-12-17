@@ -141,18 +141,18 @@ Common environment variables:
 delta-cli config init
 ```
 
-The server address needs no manual entry: it defaults to `https://delta-infra-nacos.laddery.uk` (an existing config keeps its own base_url); the CLI only prompts interactively for a Bearer Token (optional — you can also configure it later with `auth login`).
+The default gateway is `https://delta-infra-nacos.laddery.uk`, and an existing config keeps its original address. Interactive init asks in turn for the Bearer Token and API Key if they are not provided; both can be skipped and configured later with `auth login`.
 
-To point at a self-hosted server, specify it once via flag or environment variable:
+For a self-hosted deployment, provide the gateway root address. The CLI appends `/sandbox/api/v1`, `/science_tool` or `/infra`; do not repeat the API path.
 
 ```bash
 # Via flag
 delta-cli config init \
-  --base-url http://your-server/api/v1 \
+  --base-url https://your-gateway.example.com \
   --token your-token
 
 # Via environment variable (API Key or Token, pick one)
-export DELTA_INFRA_BASE_URL=http://your-server/api/v1
+export DELTA_INFRA_BASE_URL=https://your-gateway.example.com
 export DELTA_INFRA_API_KEY=your-api-key        # or DELTA_INFRA_TOKEN
 delta-cli config init
 ```
@@ -175,13 +175,24 @@ delta-cli auth login --token <your-token>
 # Interactive login (paste the Key/Token; the CLI detects the format automatically)
 delta-cli auth login
 
-# Show auth status
+# Show the auth method in effect locally
 delta-cli auth status
 ```
 
-You can also provide credentials via environment variables: `DELTA_INFRA_API_KEY=<key>` / `DELTA_INFRA_TOKEN=<token>`.
+`auth status` only inspects local config. Use `delta-cli quota` to read-only verify whether the current gateway and credential can reach the quota endpoint.
+
+Environment variables override the config file field by field, and credentials are then selected with API Key taking priority. When an API Key already exists, setting `DELTA_INFRA_TOKEN` alone may still use the existing Key. `config init` persists the values provided; omitting a credential for the same address may keep the old value, and switching addresses clears the old server's credentials. When a temporary gateway address does not match the saved one, `auth login` refuses to write.
 
 ### 3. Sandbox lifecycle
+
+For pure CPU tasks, first filter images with `delta-cli sandbox images --cpu-only`, then pass the returned `image_name` to `create --image-name` and set `--gpu 0`. `--cpu-only` is a listing filter; `--gpu 0` is what specifies the number of cards requested at create time. For zero-card tasks, omit `--gpu-type` and `--gpu-mem`.
+
+```bash
+delta-cli sandbox images --cpu-only
+delta-cli sandbox recommend --cpu 2 --memory 8Gi --gpu 0
+```
+
+For a zero-card request the new server recommends only images that are visible, support pure CPU, and meet the minimum CPU and memory requirements; when nothing matches, the new CLI exits 7 with `error.details.error_code` set to `NO_IMAGE_FOUND`. An older server may recommend GPU-only images, so check the catalog. An older CLI may show only the error message and hint. The following is a GPU task example.
 
 ```bash
 # Create a sandbox with a GPU (--max-life defaults to 30 minutes; raise it for long tasks)
@@ -190,34 +201,29 @@ You can also provide credentials via environment variables: `DELTA_INFRA_API_KEY
 #     image pull / readiness time counts towards max-life; the platform reclaims the sandbox at expiry.
 #   - Third-party compute: the clock starts when the sandbox is ready (started_at),
 #     and the server-side cleanup reclaims it at max-life plus up to 10 minutes of grace.
-#   - Auto-reclaim (including an early platform reclaim) does NOT write back to OSS; pull the
-#     artifacts or call `sandbox finish` explicitly if you need to keep them. `sandbox status`
-#     returns expires_at / reclaim_source / termination_reason, and a finished sandbox stays queryable.
+#   - Auto-reclaim does NOT write back to OSS. Pull important files ahead of time and verify them.
+#     `sandbox status` returns expires_at / reclaim_source /
+#     termination_reason, and a finished sandbox stays queryable.
 # ⚠️ Resource semantics: `--memory` is the container CPU memory TOTAL (one per sandbox); `--gpu-mem` is the memory PER CARD (MiB) —
 # `--gpu 2 --gpu-mem 8000` = 8000MiB per card, 16000MiB total (private compute schedules straight from the per-card annotation;
 # third-party compute backends treat --gpu-mem as total memory ÷ card count). The per-card memory limit is visible via `sandbox resources` (the private-compute group's `memory_mib`).
 # Note: the server removed the shmSize / devices resource fields; the CLI's --shm-size / --devices have been removed.
 # `--ready-timeout` caps how long the CREATE step waits for the sandbox to become ready (seconds, default 600, range 10-1800):
 # a cold node fetching a large image layer (e.g. 2.9GB) often takes longer than 60s, so raising it avoids error_code=SandboxReadyTimeout.
-# Applies to all compute sources (private compute / third-party compute). Distinct from --max-life (the lifetime after a successful create).
+# Applies to all compute sources (private compute / third-party compute). Distinct from --max-life (the lifetime, clock origin as above).
 delta-cli sandbox create \
   --image-name "PyTorch CUDA13 (GPU)" \
   --cpu 4 --memory 16Gi --gpu 1 \
   --max-life 120
 
-# Sandbox that must live long and not be auto-cleaned: add --no-auto-cleanup
-# (it disables both the platform TTL and the server-side cleanup; only explicit kill/finish destroys it)
-delta-cli sandbox create \
-  --image-name "PyTorch CUDA13 (GPU)" \
-  --cpu 4 --memory 16Gi --gpu 1 \
-  --no-auto-cleanup
+# To disable auto-cleanup, use --no-auto-cleanup at create time and destroy explicitly after the task.
 
 # Run a command (short tasks run synchronously; use run-bg instead of run for long tasks)
 delta-cli sandbox run <sandbox_id> \
   --command "<command>" \
   --timeout 3600
 
-# v1.0.85+ sandbox run uses an SSE real-time stream: stdout carries raw data: frames (no trailing envelope);
+# sandbox run outputs SSE by default. On success stdout carries raw data: frames; on failure an error envelope may be appended;
 # exit_code / log_file / stdout_tail / duration_seconds are in the complete frame
 delta-cli sandbox run <sandbox_id> --command "echo '{\"status\":\"ok\",\"result\":\"done\"}'" --timeout 60
 
@@ -231,16 +237,19 @@ delta-cli sandbox run <sandbox_id> --command "python run.py" --timeout 600 --for
 # Background task + wait + unified result
 delta-cli sandbox run-bg <sandbox_id> --command "python train.py" --timeout 3600 --wait --format json
 
-# Read a result file
-delta-cli sandbox read <sandbox_id> --path /workspace/result.json
+# If the task wrote result.json in the sandbox working directory, read and download it
+delta-cli sandbox read <sandbox_id> --path result.json
+delta-cli sandbox pull <sandbox_id> --source result.json --target ./result.json
 
-# Destroy the sandbox (the destroy keeps running server-side; the response carries request_id)
+# Verify the results and local files, then destroy. If you only get `pending`, query the final state with the returned request_id
 delta-cli sandbox kill <sandbox_id>
-
-# Idempotent create retries + reconciliation afterwards
-delta-cli sandbox create --image-name <image name> --idempotency-key retry-001
 delta-cli sandbox operation <request_id>
 ```
+
+- Before the first submission, **save a unique idempotency key** `--idempotency-key` and the parameters for each logical request. On a disconnect, `pending` or `uncertain`, first reconcile with `sandbox operation <request_id>`. When the request ID is missing, look it up by idempotency key with `sandbox operation --operation create --limit 20`. When retrying the same request, reuse the original key and parameters. On `IdempotencyConflict`, check the parameters; do not treat the conflicting record as this result. After a successful replay, confirm the sandbox is still usable with `sandbox status <sandbox_id>`.
+- Automation scripts should **check both the process exit code and the execution result**, verifying `ok`, `finished`, `exit_code` and the execution ID. `result_summary` may carry only progress information, so validate the business result independently. The CLI does not generate `result.json` automatically.
+- **A directory download may still return `ok=true` when files are missing.** Verify `warnings`, `incomplete`, `files`, `entries`, the local files and `digest_verified`. When a filter matches nothing there may be no `incomplete`. Restore the required files before running `kill` or `finish`.
+- **Check destroy and write-back separately.** `operation_status=pending` only means accepted. Query `data.status` with `sandbox operation <request_id>`. A successful destroy may still fail to write back. Write-back is confirmed only when `data.writeback_status` in the direct receipt, or `data.result.writeback_status` in the ledger, is `succeeded`; `failed` means failure, `skipped` means skipped, and a missing field means the outcome is unknown.
 
 ## Command list
 
@@ -255,7 +264,7 @@ delta-cli sandbox operation <request_id>
 | `delta-cli auth login` | Interactive login (detects API Key / Token automatically) |
 | `delta-cli auth login --apikey <key>` | API Key authentication (recommended) |
 | `delta-cli auth login --token <token>` | Token authentication |
-| `delta-cli auth status` | Show auth status |
+| `delta-cli auth status` | Show the auth method in effect locally; does not contact the server |
 | `delta-cli upgrade` | Upgrade the CLI and AI Skills to the latest version |
 | `delta-cli upgrade --check` | Check whether an update is available |
 | `delta-cli upgrade --cli-only` | Only upgrade the CLI binary |
@@ -275,21 +284,21 @@ delta-cli sandbox operation <request_id>
 |---------|-------------|
 | `delta-cli sandbox list` | List the current user's sandbox instances (the new server returns summary fields `sandbox_id`/`status`/`image` by default; use `sandbox status <id>` when you need the full fields) |
 | `delta-cli sandbox resources` | Show the platform's live inventory (GPU/memory/cores) grouped by compute source (`compute_sources[].source`: private / third-party); this is platform inventory, not account quota — use `delta-cli quota` for account limits |
-| `delta-cli sandbox images` | Show the available image list (each entry has `image_name`/`tags`/`description`/`supports_shared_workspace`; the new server may also include `source` (always present; private/third_party)/`provider_label`/`compatible_gpu_types` — the last one can be used to pick a `--gpu-type` allowed by your plan. `supports_shared_workspace=true` means that compute source supports a shared workspace and can pair with `--shared-workspace`; the actual seed/write-back is decided at create time by probing for rclone inside the image) |
-| `delta-cli sandbox recommend --cpu N --memory XGi` | Get a resource configuration recommendation (the new server may also return `source`/`gpu_type`/`provider_label`; `gpu_type` can be fed straight into create's `--gpu-type`) |
-| `delta-cli sandbox create --image-name <image name> [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | Create a sandbox container (`--image` is the legacy alias; **`--idempotency-key`**: retrying with the same key replays the original sandbox instead of creating a second one, and a different request under the same key is rejected; the response carries `request_id`/`operation_status`/`replayed`; `--no-auto-cleanup` disables both the platform TTL and the server-side cleanup, so only an explicit kill/finish destroys it; `--shared-workspace` defaults to true: enables the shared workspace (seed/write-back determined at create time by probing for rclone in the image; skipped when absent, data not persistent across sandboxes); false skips seed/write-back, suited to fast tasks; `--ready-timeout` applies to all compute sources (default 600, range 10-1800) — raise it on a cold node fetching a large image for the first time to avoid `error_code=SandboxReadyTimeout`, and note it is unrelated to `--max-life` (lifetime); `--shm-size` / `--devices` were removed together with the server's shmSize/devices fields) |
+| `delta-cli sandbox images [--cpu-only]` | With `--cpu-only`, list only images with `supports_cpu_only=true`. Omit the filter to see the available image list (each entry has `image_name`/`tags`/`description`/`supports_shared_workspace`; the new server may also include `source` (always present; private/third_party)/`provider_label`/`compatible_gpu_types` — the last one can be used to pick a `--gpu-type` allowed by your plan. `supports_shared_workspace=true` means that compute source supports a shared workspace and can pair with `--shared-workspace`; the actual seed/write-back is decided at create time by probing for rclone inside the image) |
+| `delta-cli sandbox recommend --cpu N --memory XGi [--gpu N] [--gpu-mem N]` | The recommendation may include `source`, `gpu_type` and `provider_label`. `estimated_price_per_hour` may be null; when a credit quote is present, read `credits` and `price_unit` together. |
+| `delta-cli sandbox create --image-name <image name> [--cpu N --memory XGi --gpu N] [--gpu-type <model>] [--gpu-mem N] [--max-life M] [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | Create a sandbox container; `--gpu` defaults to 0 (`--image` is the legacy alias; **`--idempotency-key`**: retrying with the same key replays the original sandbox instead of creating a second one, and a different request under the same key is rejected; the response carries `request_id`/`operation_status`/`replayed`; `--no-auto-cleanup` disables both the platform TTL and the server-side cleanup, so only an explicit kill/finish destroys it; `--shared-workspace` defaults to true: enables the shared workspace (seed/write-back determined at create time by probing for rclone in the image; skipped when absent, data not persistent across sandboxes); false skips seed/write-back, suited to fast tasks; `--ready-timeout` applies to all compute sources (default 600, range 10-1800) — raise it on a cold node fetching a large image for the first time to avoid `error_code=SandboxReadyTimeout`, and note it is unrelated to `--max-life` (lifetime); `--shm-size` / `--devices` were removed together with the server's shmSize/devices fields) |
 | `delta-cli sandbox extend <id> --max-life N` | **Dynamically extend** a running sandbox's max-life (N must exceed the elapsed lifetime and be ≤10080; the new expiry must be later than the current expiry — **extend-only, shortening is not accepted**; use `kill`/`finish` for an early reclaim; `--no-auto-cleanup` sandboxes need no renewal); without `--max-life` it queries the current lifecycle (elapsed/remaining/expiry); `status` output includes a `data.lifecycle` summary (elapsed/remaining/expiry; omitted when the lifecycle API is unavailable) |
 | `delta-cli sandbox connect <id>` | Connect to a sandbox |
 | `delta-cli sandbox status <id>` | Show sandbox status; returns `expires_at` / `reclaim_source`, and a finished sandbox stays queryable with `termination_reason` / `termination_remark` / `terminated_at` (e.g. `max_life_exceeded` / `platform_expired` (platform-side expiry) / `platform_failed` (Pod failure) / `platform_terminated` (other remote termination) / `platform_gone` (the remote object no longer exists) / `user_killed` / `user_finished`; the underlying k8s reason is in `termination_remark`) |
-| `delta-cli sandbox finish <id> [--no-wait]` | Save results and destroy; the destroy is a **server-side task** and the response carries `request_id`/`operation_status` (`--no-wait` returns `pending` immediately and the task continues after a disconnect — reconcile it with `sandbox operation <request_id>`) |
-| `delta-cli sandbox kill <id> [--no-wait]` | Destroy a sandbox (without saving results); the response carries `request_id`/`operation_status`, so after an interrupted call or a network error the real terminal state can be queried with `sandbox operation` |
+| `delta-cli sandbox finish <id> [--results <JSON object>] [--no-wait]` | Submit structured results and destroy. To keep files, download and verify them first. `--no-wait` only waits for acceptance. |
+| `delta-cli sandbox kill <id> [--no-wait]` | Destroy a sandbox. As with `finish`, shared-workspace write-back depends on the image and the backend and must be verified separately. |
 | `delta-cli sandbox operation [request_id] [--sandbox-id <id>] [--operation create\|destroy] [--limit N]` | Query the server-side operation ledger: with a `request_id` it fetches that single operation, otherwise it lists the recent create/destroy records (terminal state, time, reason) for billing and resource reconciliation; failed records carry a `diagnostics` summary (`error_code`/`stage`/`hint`/`provider_label`), so the nested `result` does not need to be parsed |
-| `delta-cli sandbox run <id> --command "..." [--timeout <sec>] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` | Run a command synchronously. By default (`--format sse`) the raw SSE `data:` frames are passed through to stdout with no trailing envelope, and `exit_code`/`log_file`/`stdout_tail`/`duration_seconds` are in the `complete` frame; `--format json` (or `--json-result`) prints exactly **one** JSON envelope whose `data` holds `execution_id`/`finished`/`exit_code`/`stdout_tail`/`stderr_tail`/`stdout_size`/`stderr_size`/`log_file`/`duration_seconds`/`result_summary`, and on failure it is `{ok:false,error,data}` with a non-zero process exit code; `--summary`/`--artifacts` only apply on the legacy-server fallback path. **Exit-code semantics**: a non-zero command exit → `error.type=command_failed`, process exit code **8**; the command finished but its **exit status is unknown** (the stream ended before the `complete` frame, or only an error frame arrived) → `error.type=unknown_execution_state`, process exit code 13 — the CLI **never synthesizes a success** |
+| `delta-cli sandbox run <id> --command "..." [--timeout <sec>] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` | Run synchronously; passes SSE through by default. `--format json` or `--json-result` prints one JSON envelope. The CLI exits 8 when a non-zero command exit is confirmed, and exits 13 when the execution result cannot be confirmed. `--summary` and `--artifacts` only apply on the legacy-server fallback path. |
 | `delta-cli sandbox run-bg <id> --command "..." [--timeout <sec>] [--wait] [--cancel-on-timeout] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` | Run a command in the background; without `--wait` it returns `{execution_id, sandbox_id}` immediately (with `--format json`, the unified result object with `finished=false`); with `--wait` it follows via SSE (raw `data:` frames to stdout, no trailing envelope); `--format json` prints exactly one envelope with the same structure as `sandbox run --format json`. **On a wait timeout** → `error.type=timeout` and a **non-zero** process exit code, with `error.details` keeping `sandbox_id`/`execution_id`/`remote_state` (`not_cancelled`/`cancelled`/`cancel_failed`) so the command can be queried or cancelled afterwards; `remote_state=not_cancelled` means only the local wait stopped and **the remote command may still be running**. The remote command is left running by default — add `--cancel-on-timeout` to cancel it (a failed cancel is reported as `cancel_failed`) |
 | `delta-cli sandbox logs <id> [--execution-id <eid>] [--tail N --grep <pattern> --context N] [--stream]` | Show background logs (`--execution-id` may be omitted: the query is then sandbox-scoped and the server uses Elasticsearch, returning an array grouped by execution_id); by default it returns `stdout_tail` (~800 bytes) + `stderr_tail` (~200 bytes) + `stdout_size`/`stderr_size`; `--tail/--grep/--context` filter both streams; `--stream` follows live (SSE) |
 | `delta-cli sandbox cancel <id> --execution-id <eid>` | Interrupt a background command |
-| `delta-cli sandbox read <id> --path <path> [--output <local path>] [--tail N] [--grep <pattern>] [--offset N] [--limit N] [--context N] [--max-bytes N] [--parse-json]` | Read a file in the container; `--output <path>` saves it locally; `--tail`/`--grep` filter the output. **A full copy (no `--tail`/`--grep`/`--offset`/`--limit`/`--max-bytes`) is byte-exact**: it goes through the chunked download path (binary-safe, sha256-verified — the envelope reports `byte_exact:true`, `integrity:"sha256"`, `digest_verified`). With a range filter the filter is applied to the **exact bytes**, so the copy is a byte-exact slice of the original (`byte_exact:true`, `integrity:"sha1"`). Printed inline, a text file gives `content` (strictly decoded, `byte_exact:true`) while a **non-UTF-8 file gives no `content` at all** — the exact original bytes are in `content_base64` (base64-decode it) and the envelope is marked `byte_exact:true`. Only a server that does not support that negotiation returns the lossy text (`integrity:"text_decoded"`, with a warning on stderr). An `--output` that names an existing local directory receives the file inside it, under its own name (the way `cp file dir/` works). |
-| `delta-cli sandbox pull <id> --source <sandbox path> --target <local path> [--pattern <glob>] [--concurrency N] [--no-resume] [--no-verify]` | Pull files/dirs from the sandbox to local (mirror of `upload`; flag direction reversed: source=remote, target=local). **Directories are always pulled recursively** (`--recursive` is kept for compatibility only and is no longer needed); the transfer uses the **chunked download** path: binary-safe, end-to-end **sha256** verified (`digest_verified`), **resumable** (a partial `<target>.delta.part` is reused), and **parallel** across files and chunks (`--concurrency`, default 4) — so a large file is not bound by a single command timeout. The server publishes its limits with every response (`limits`): 4 MiB chunks (16 MiB max), 100 GiB max per file, 120 s per chunk, 600 s for the whole-file digest. `--no-resume` ignores a leftover `.delta.part`; `--no-verify` skips the sandbox-side sha256 comparison. **The payload moves as raw bytes** (the server's binary endpoint, so it is not inflated by base64; older servers fall back automatically), and **the chunks must tile the whole file**: a gap or an interrupted transfer is reported as a failure, never as a successful download. When `--target` names an existing local directory, the file is written inside it under its own name (the way `cp file dir/` works) |
+| `delta-cli sandbox read <id> --path <path> [--output <local path>] [--tail N] [--grep <pattern>] [--offset N] [--limit N] [--context N] [--max-bytes N] [--parse-json]` | Direct reads return `content` or `content_base64`. When filtering is combined, `--tail` selects the trailing lines first, then `--grep` and `--context` narrow them, and finally `--offset` bytes are skipped from the filtered result. When both `--limit` and `--max-bytes` are positive, the smaller wins. Non-UTF-8 bytes, and ranges that cut through a multibyte character, use Base64. After filtering, `size` and `sha1` reflect the bytes actually returned. An older CLI may still return the full Base64 and the original file digest. `--output` writes the selected content locally, and an older server that returns only lossy text reports `byte_exact=false`. A full file via `--output` uses the chunked download; verify `digest_verified`. When the target is an existing directory, the file keeps its own name. |
+| `delta-cli sandbox pull <id> --source <sandbox path> --target <local path> [--pattern <glob>] [--concurrency N] [--no-resume] [--no-verify]` | Pull files/dirs from the sandbox to local (mirror of `upload`; flag direction reversed: source=remote, target=local). **Directories are always pulled recursively** (`--recursive` is kept for compatibility only and is no longer needed); the transfer uses the **chunked download** path: binary-safe, end-to-end **sha256** verified (`digest_verified`), **resumable** (a partial `<target>.delta.part` is reused), and **parallel** across files and chunks (`--concurrency`, default 4) — so a large file is not bound by a single command timeout. The server publishes its limits with every response (`limits`): 4 MiB chunks (16 MiB max), 100 GiB max per file, 120 s per chunk, 600 s for the whole-file digest. `--no-resume` ignores a leftover `.delta.part`; `--no-verify` skips the sandbox-side sha256 comparison. **The payload moves as raw bytes** (the server's binary endpoint, so it is not inflated by base64; older servers fall back automatically), and **the chunks must tile the whole file**: a missing or interrupted chunk of a single file is an error. A directory download additionally requires checking each receipt and the local files. When `--target` names an existing local directory, the file is written inside it under its own name (the way `cp file dir/` works) |
 | `delta-cli sandbox write <id> --path <path> --source <local path>` | Write a file. **Binary-safe**: the content travels as raw bytes (the server's binary endpoint, with a base64 fallback for older servers) and the CLI declares its `size`/`sha256`, which the server verifies before writing (a mismatch is rejected); the response carries `server_sha256`/`sha256`/`size`/`size_verified`. A `--source` above 32 MiB goes through the streaming upload path instead of being read into memory |
 | `delta-cli sandbox write-multiple <id> --entry <remote path>=<local path>` | Write multiple files; on partial failure it returns a non-zero exit code and keeps a per-item receipt |
 | `delta-cli sandbox ls <id> --path <path>` | List a directory (a path that is a file, or is missing, is rejected with an explicit error instead of a generic provider failure) |
@@ -337,19 +346,19 @@ The cloud XRD phase-identification, artifact, CIF simulation and refinement cont
 
 ## Output format
 
-All commands return a unified JSON envelope:
+Most commands return a single JSON envelope. `sandbox run`, `sandbox run-bg --wait` and `sandbox logs --stream` output an SSE/event stream by default. A stream may append an error envelope after events, and a wait timeout may first print an `ok=true` snapshot. Read until the process exits before judging the result. Use `--format json` when running commands from automation.
 
 ```json
-// success
-{"ok":true,"data":{"id":"sb-xxx","status":"running"}}
+{"ok":true,"data":{"sandbox_id":"sb-xxx","status":"running"}}
+```
 
-// error
+```json
 {"ok":false,"error":{"type":"auth","message":"not authenticated","hint":"run 'delta-cli auth login'","request_id":"create_a1b2c3"}}
 ```
 
 `error.hint` gives the actionable next step (for a failed create it names the concrete cause - for example, the image was not cached on the target node, so retry or pick a GPU type whose node already has the image), and `error.request_id` identifies the same failure in the server log. On the new server, a failed create also carries structured diagnostics in `error.details` (`diagnostics_version`/`stage`/`retryable`/`suggested_actions`, plus nested `details` such as `suggested_gpu_types` and `provider_label`); when the client has no hint table for an error code, it prefers the server-provided `hint`.
 
-Business errors and idempotent no-op successes also carry `data.error_code` (for example `sandbox_not_found` / `sandbox_already_gone` / `expose_not_found` / `port_pool_exhausted` / `upstream_unavailable`). The CLI chooses `error.type` and `hint` from that code first and does not depend on server wording; branch on `error.type` / `data.error_code`, never on the message text.
+Judge the result first from `error.type` and the process exit code. A business error code may appear in `error.details.error_code`, and a receipt such as an idempotent success may carry `data.error_code`. On error, `data` may still be returned for recovery. Avoid depending on the `message` text.
 
 Error types and exit codes:
 
@@ -365,7 +374,7 @@ Error types and exit codes:
 | internal | 10 | Client internal error |
 | timeout | 11 | `run-bg --wait` local wait deadline elapsed (the remote command may still be running; see `error.details`) |
 | content_integrity_mismatch / content_size_mismatch | 12 | File-transfer verification failed (sha256 or byte-count mismatch) |
-| unknown_execution_state | 13 | The command finished but its exit status is unknowable (**never treated as success**) |
+| unknown_execution_state | 13 | The execution result cannot be confirmed and the command may still be running. Keep the execution ID and verify with `sandbox logs <id> --execution-id <eid>` |
 
 ## AI Agent Skills
 
