@@ -248,7 +248,7 @@ delta-cli sandbox operation <request_id>
 
 | Command | Description |
 |---------|-------------|
-| `delta-cli config init` | Initialize the config file |
+| `delta-cli config init` | Initialize the config file. When an API Key already exists, passing `--token` alone saves the Token and warns that the API Key still takes priority |
 | `delta-cli config show` | Show current config (sensitive fields masked) |
 | `delta-cli config set <key> <value>` | Set a config value |
 | `delta-cli config remove <key>` | Remove a config value (supports `token`, `apikey`) |
@@ -291,18 +291,18 @@ delta-cli sandbox operation <request_id>
 | `delta-cli sandbox read <id> --path <path> [--output <local path>] [--tail N] [--grep <pattern>] [--offset N] [--limit N] [--context N] [--max-bytes N] [--parse-json]` | Read a file in the container; `--output <path>` saves it locally; `--tail`/`--grep` filter the output. **A full copy (no `--tail`/`--grep`/`--offset`/`--limit`/`--max-bytes`) is byte-exact**: it goes through the chunked download path (binary-safe, sha256-verified — the envelope reports `byte_exact:true`, `integrity:"sha256"`, `digest_verified`). With a range filter the filter is applied to the **exact bytes**, so the copy is a byte-exact slice of the original (`byte_exact:true`, `integrity:"sha1"`). Printed inline, a text file gives `content` (strictly decoded, `byte_exact:true`) while a **non-UTF-8 file gives no `content` at all** — the exact original bytes are in `content_base64` (base64-decode it) and the envelope is marked `byte_exact:true`. Only a server that does not support that negotiation returns the lossy text (`integrity:"text_decoded"`, with a warning on stderr). An `--output` that names an existing local directory receives the file inside it, under its own name (the way `cp file dir/` works). |
 | `delta-cli sandbox pull <id> --source <sandbox path> --target <local path> [--pattern <glob>] [--concurrency N] [--no-resume] [--no-verify]` | Pull files/dirs from the sandbox to local (mirror of `upload`; flag direction reversed: source=remote, target=local). **Directories are always pulled recursively** (`--recursive` is kept for compatibility only and is no longer needed); the transfer uses the **chunked download** path: binary-safe, end-to-end **sha256** verified (`digest_verified`), **resumable** (a partial `<target>.delta.part` is reused), and **parallel** across files and chunks (`--concurrency`, default 4) — so a large file is not bound by a single command timeout. The server publishes its limits with every response (`limits`): 4 MiB chunks (16 MiB max), 100 GiB max per file, 120 s per chunk, 600 s for the whole-file digest. `--no-resume` ignores a leftover `.delta.part`; `--no-verify` skips the sandbox-side sha256 comparison. **The payload moves as raw bytes** (the server's binary endpoint, so it is not inflated by base64; older servers fall back automatically), and **the chunks must tile the whole file**: a gap or an interrupted transfer is reported as a failure, never as a successful download. When `--target` names an existing local directory, the file is written inside it under its own name (the way `cp file dir/` works) |
 | `delta-cli sandbox write <id> --path <path> --source <local path>` | Write a file. **Binary-safe**: the content travels as raw bytes (the server's binary endpoint, with a base64 fallback for older servers) and the CLI declares its `size`/`sha256`, which the server verifies before writing (a mismatch is rejected); the response carries `server_sha256`/`sha256`/`size`/`size_verified`. A `--source` above 32 MiB goes through the streaming upload path instead of being read into memory |
-| `delta-cli sandbox write-multiple <id> --entry <remote path>=<local path>` | Write multiple files |
+| `delta-cli sandbox write-multiple <id> --entry <remote path>=<local path>` | Write multiple files; on partial failure it returns a non-zero exit code and keeps a per-item receipt |
 | `delta-cli sandbox ls <id> --path <path>` | List a directory (a path that is a file, or is missing, is rejected with an explicit error instead of a generic provider failure) |
 | `delta-cli sandbox stat <id> --path <path>` | File metadata |
-| `delta-cli sandbox mv <id> --entry <src=dest>` | Move/rename |
-| `delta-cli sandbox replace <id> --path <path> --old <text> --new <text>` | Replace content |
+| `delta-cli sandbox mv <id> --entry <src=dest>` | Move/rename. On partial failure, `entries` holds the completed items, `errors` the failed or unconfirmed ones, and `not_attempted` the skipped ones (if any). Verify unconfirmed items before retrying |
+| `delta-cli sandbox replace <id> --path <path> --old <text> --new <text>` | Replace by literal string, case-sensitive |
 | `delta-cli sandbox chmod <id> --path <path> --mode <octal>` | Change permissions |
 | `delta-cli sandbox rm <id> --path <path>` | Delete a file. **Files only**: a directory path is rejected (use `rmdir`), and a path that does not exist is an error rather than a silent success |
 | `delta-cli sandbox rmdir <id> --path <dir>` | Recursively delete a directory (cannot be undone). **Directories only**: a file path is rejected and the file is left untouched, and a path that does not exist is an error |
 | `delta-cli sandbox mkdir <id> --path <dir>` | Create a directory |
 | `delta-cli sandbox search <id> --path <root> --pattern <glob>` | Search files (an unterminated glob such as `[` is rejected instead of silently matching nothing) |
 | `delta-cli sandbox working-directory <id>` | Get the sandbox working directory path |
-| `delta-cli sandbox upload <id> --source <local dir> --target <sandbox path>` | Upload a directory (tar.gz + auto-extract) |
+| `delta-cli sandbox upload <id> --source <local dir> --target <sandbox path>` | Upload a directory (tar.gz + auto-extract); exits 12 when the remote manifest is missing files or sizes disagree |
 | `delta-cli sandbox expose <id> [--port N]` | Expose a sandbox service port to the public internet (frp tunnel), default port 8700 |
 | `delta-cli sandbox exposes <id>` | List the sandbox's active public port tunnels; `data.sandbox_exists=false` means the sandbox is no longer running (the list is empty) - stop polling and create a new sandbox |
 | `delta-cli sandbox dispose <id> --port N` | Recycle a public port tunnel (specify the port). Disposing on an already-destroyed sandbox is an idempotent success (`data.already_gone:true` + `data.error_code:"sandbox_already_gone"`, not a failure); when that port has no active tunnel it returns `data.error_code:"expose_not_found"` |
@@ -321,7 +321,7 @@ delta-cli sandbox operation <request_id>
 | `delta-cli science task submit --tool <tool> --operation <operation> --input '<json>' [--wait]` | Submit a durable Science task |
 | `delta-cli science task get/list/cancel/invocations/artifacts` | Query, cancel tasks, and read invocation/artifact metadata |
 | `delta-cli science file invoke --tool <tool> --endpoint <operation> --file <path>` | Invoke a controlled file/multipart operation |
-| `delta-cli science file download --tool <tool> --endpoint <operation> --params '<json>' --output <path>` | Download a raw artifact and compute its SHA-256 |
+| `delta-cli science file download --tool <tool> --endpoint <operation> --params '<json>' --output <path>` | Download a file and compute its SHA-256. When there is no attachment header and the JSON file matches the legacy success envelope (e.g. `{"code":0,"data":...}`), use `--raw-json` to keep the full content. Business errors still exit non-zero |
 
 `tools.name` and `tool_endpoints.name` are the only authoritative names for Science tool calls.
 `science list` and `science endpoints list` show the enabled entries from the server database verbatim;
