@@ -69,7 +69,7 @@ if (args[0] === "install" || args[0] === "uninstall") {
       console.error(
         `\nAuto-installed delta-cli binary failed to run (--version).\n` +
         `If npm blocked the install scripts, allow this package when reinstalling:\n` +
-        `  npm install -g @delta-infra/cli --allow-scripts=@delta-infra/cli\n`
+        `  npm install -g @delta-agentcloud/cli --allow-scripts=@delta-agentcloud/cli\n`
       );
       process.exit(1);
     }

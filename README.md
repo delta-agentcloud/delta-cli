@@ -141,7 +141,7 @@ Common environment variables:
 delta-cli config init
 ```
 
-The default gateway is `https://delta-infra-nacos.laddery.uk`, and an existing config keeps its original address. Interactive init asks in turn for the Bearer Token and API Key if they are not provided; both can be skipped and configured later with `auth login`.
+The default gateway is `https://delta-infra-nacos.laddery.uk`, and an existing config keeps its original address. Interactive init prompts for an API Key if it is not provided; it can be skipped and configured later with `auth login`.
 
 For a self-hosted deployment, provide the gateway root address. The CLI appends `/sandbox/api/v1`, `/science_tool` or `/infra`; do not repeat the API path.
 
@@ -149,11 +149,11 @@ For a self-hosted deployment, provide the gateway root address. The CLI appends 
 # Via flag
 delta-cli config init \
   --base-url https://your-gateway.example.com \
-  --token your-token
+  --apikey your-api-key
 
-# Via environment variable (API Key or Token, pick one)
+# Via environment variable
 export DELTA_INFRA_BASE_URL=https://your-gateway.example.com
-export DELTA_INFRA_API_KEY=your-api-key        # or DELTA_INFRA_TOKEN
+export DELTA_INFRA_API_KEY=your-api-key
 delta-cli config init
 ```
 
@@ -161,18 +161,15 @@ The config file is stored at `~/.delta-infra/config.json` (mode 0600).
 
 ### 2. Authentication
 
-Two credential types are supported: **API Key** and **Bearer Token** (API Key takes priority).
+Only **API Key** authentication is supported (Bearer Token authentication has been removed).
 
 **Get an API Key**: sign in to the Delta Agent Cloud **web console** and generate a key on the **API Keys** page.
 
 ```bash
-# API Key (recommended)
+# Log in
 delta-cli auth login --apikey <your-api-key>
 
-# Token
-delta-cli auth login --token <your-token>
-
-# Interactive login (paste the Key/Token; the CLI detects the format automatically)
+# Interactive login (paste the API Key directly)
 delta-cli auth login
 
 # Show the auth method in effect locally
@@ -181,7 +178,9 @@ delta-cli auth status
 
 `auth status` only inspects local config. Use `delta-cli quota` to read-only verify whether the current gateway and credential can reach the quota endpoint.
 
-Environment variables override the config file field by field, and credentials are then selected with API Key taking priority. When an API Key already exists, setting `DELTA_INFRA_TOKEN` alone may still use the existing Key. `config init` persists the values provided; omitting a credential for the same address may keep the old value, and switching addresses clears the old server's credentials. When a temporary gateway address does not match the saved one, `auth login` refuses to write.
+You can also provide credentials via the environment variable `DELTA_INFRA_API_KEY=<key>`.
+
+`DELTA_INFRA_API_KEY` overrides `apikey` in the config file. `config init` persists the values you provide; omitting the credential for the same server may keep the old value, while changing the server clears the old server's credential. `auth login` refuses to write when a temporary base URL differs from the stored one. API keys stored in the legacy `token` field are migrated to `apikey` automatically; JWT token authentication is no longer supported, and JWTs in the config are dropped on load — run `delta-cli auth login --apikey <key>` to reconfigure.
 
 ### 3. Sandbox lifecycle
 
@@ -257,13 +256,12 @@ delta-cli sandbox operation <request_id>
 
 | Command | Description |
 |---------|-------------|
-| `delta-cli config init` | Initialize the config file. When an API Key already exists, passing `--token` alone saves the Token and warns that the API Key still takes priority |
+| `delta-cli config init` | Initialize the config file |
 | `delta-cli config show` | Show current config (sensitive fields masked) |
 | `delta-cli config set <key> <value>` | Set a config value |
-| `delta-cli config remove <key>` | Remove a config value (supports `token`, `apikey`) |
-| `delta-cli auth login` | Interactive login (detects API Key / Token automatically) |
-| `delta-cli auth login --apikey <key>` | API Key authentication (recommended) |
-| `delta-cli auth login --token <token>` | Token authentication |
+| `delta-cli config remove <key>` | Remove a config value (supports `apikey`) |
+| `delta-cli auth login` | Interactive login (enter an API Key) |
+| `delta-cli auth login --apikey <key>` | API Key authentication |
 | `delta-cli auth status` | Show the auth method in effect locally; does not contact the server |
 | `delta-cli upgrade` | Upgrade the CLI and AI Skills to the latest version |
 | `delta-cli upgrade --check` | Check whether an update is available |
@@ -466,8 +464,8 @@ cp bin/delta-cli-windows-amd64.exe \
 #   Reload in the Electron UI, or restart the sidecar process manually
 ```
 
-> **Note**: after replacing `delta-cli`, if a token is already configured in `~/.delta-infra/config.json`,
-> the Sandbox and Science Skills work immediately; otherwise configure it first with `auth login`.
+> **Note**: after replacing `delta-cli`, if `apikey` is already configured in `~/.delta-infra/config.json` (an API Key stored in the legacy `token` field is migrated automatically),
+> the Sandbox and Science Skills work immediately; otherwise configure it first with `auth login --apikey`.
 
 ## Build and Release
 
