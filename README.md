@@ -193,6 +193,40 @@ delta-cli sandbox recommend --cpu 2 --memory 8Gi --gpu 0
 
 For a zero-card request the new server recommends only images that are visible, support pure CPU, and meet the minimum CPU and memory requirements; when nothing matches, the new CLI exits 7 with `error.details.error_code` set to `NO_IMAGE_FOUND`. An older server may recommend GPU-only images, so check the catalog. An older CLI may show only the error message and hint. The following is a GPU task example.
 
+### Private images (image snapshots)
+
+You can save a configured sandbox's root disk as your own immutable private image version, then create new independent sandboxes from it:
+
+```bash
+# 1. Create a source sandbox (initially requires the shared workspace to be disabled)
+delta-cli sandbox create --image-name "PyTorch CUDA13 (GPU)" --cpu 2 --memory 8Gi --gpu 1 --shared-workspace=false --max-life 120
+
+# 2. Save it as a private image and wait for ready (saving again under the same name creates a new version)
+delta-cli sandbox image save "$SID" --name torch-dev --description "PyTorch 2.4 + CUDA 12.4" --wait --timeout 900
+
+# 3. View your own private images
+delta-cli sandbox image list
+delta-cli sandbox image get "$PRIVATE_IMAGE_ID"
+
+# 4. Create a new sandbox from that version (each create is an independent instance with freshly allocated resources and lifecycle)
+delta-cli sandbox create --private-image-id "$PRIVATE_IMAGE_ID" --cpu 2 --memory 8Gi --gpu 1 --shared-workspace=false
+
+# 5. Delete the version when no active sandbox uses it
+delta-cli sandbox image delete "$PRIVATE_IMAGE_ID"
+```
+
+Notes:
+- `--private-image-id` is mutually exclusive with `--image-name`/`--image`; `private_image_id` is immutable and the name is only for human identification — scripts should store the ID.
+- Only supported private-compute source sandbox root disk filesystems are saved; processes/memory/GPU memory/connections are not saved. The source sandbox must use `--shared-workspace=false` and pass the isolation check.
+- Only versions in `ready` state can be used to create sandboxes; versions that are saving or preparing cannot be deleted (`PRIVATE_IMAGE_BUSY`).
+- Release sandboxes using the version before deleting it, otherwise the delete returns `PRIVATE_IMAGE_IN_USE`.
+- Private images are disabled by default (all tiers have `allow_private_images=false`). Administrators can authorize per user (`PUT /api/admin/private-images/users/{user_id}/permission`) or enable `allow_private_images` per tier; user-level authorization takes precedence over tier settings, and an admin role only means unlimited resources — access is still denied by default.
+- Private image quotas (version count, per-version/account total, concurrent saves, tier resource configuration) are server-limited; view them through the `private_images` field of `delta-cli quota` (`allowed` indicates whether the current account is authorized; when `unlimited=true`, limit fields are `null`).
+- `save` without `--wait` only means the request was accepted (usually returns `creating`) and does not mean the save ultimately succeeded; poll with `sandbox image get` until `ready` or `failed`.
+- `save --wait` waits for the final state: `ready` succeeds; `failed`/`deleted` return an error; `failed_cleanup` keeps polling until `--timeout` (after a timeout, confirm with `image get`; background cleanup may still be running).
+- Error codes distinguish: `PRIVATE_IMAGE_DISABLED` means the private image feature is globally disabled; `PRIVATE_IMAGES_DISABLED` means the current account has no permission (default deny, user forbidden, or tier not enabled).
+- External responses only expose user-facing fields such as `private_image_id`, never internal snapshot IDs, repository references, or digests.
+
 ```bash
 # Create a sandbox with a GPU (--max-life defaults to 30 minutes; raise it for long tasks)
 # ⚠️ Lifecycle timing (see skills/delta-sandbox/references/lifecycle.md):
@@ -268,7 +302,7 @@ delta-cli sandbox operation <request_id>
 | `delta-cli upgrade --cli-only` | Only upgrade the CLI binary |
 | `delta-cli upgrade --skills-only` | Only upgrade AI Skills |
 | `delta-cli usage` | Show current user info and remaining credits (credits only, not hardware quota) |
-| `delta-cli quota` | Show account hardware quota: GPU/GPU memory/CPU/memory/concurrency limits, used and remaining, GPU trial duration, and GPU/provider/model/image allowlists (`null` = unlimited, `0` = zero quota) |
+| `delta-cli quota` | Show account hardware quota: GPU/GPU memory/CPU/memory/concurrency limits, used and remaining, GPU trial duration, and GPU/provider/model/image allowlists (`null` = unlimited, `0` = zero quota). Also includes the `private_images` private image quota: version count/concurrent saves, per-version limit, account total, used/reserved, the `allowed` permission switch, and `unlimited` (when `true`, limit fields are `null`) |
 | `delta-cli quota --pool` | Parent account: show the sub-account hardware quota pool (pool, allocated, remaining to allocate); a sub-account receives its inherited effective values |
 | `delta-cli --version` | Show version |
 
@@ -283,8 +317,12 @@ delta-cli sandbox operation <request_id>
 | `delta-cli sandbox list` | List the current user's sandbox instances (the new server returns summary fields `sandbox_id`/`status`/`image` by default; use `sandbox status <id>` when you need the full fields) |
 | `delta-cli sandbox resources` | Show the platform's live inventory (GPU/memory/cores) grouped by compute source (`compute_sources[].source`: private / third-party); this is platform inventory, not account quota — use `delta-cli quota` for account limits |
 | `delta-cli sandbox images [--cpu-only]` | With `--cpu-only`, list only images with `supports_cpu_only=true`. Omit the filter to see the available image list (each entry has `image_name`/`tags`/`description`/`supports_shared_workspace`; the new server may also include `source` (always present; private/third_party)/`provider_label`/`compatible_gpu_types` — the last one can be used to pick a `--gpu-type` allowed by your plan. `supports_shared_workspace=true` means that compute source supports a shared workspace and can pair with `--shared-workspace`; the actual seed/write-back is decided at create time by probing for rclone inside the image) |
+| `delta-cli sandbox image save <sid> --name <name> [--description <description>] [--idempotency-key <key>] [--wait] [--timeout <sec>]` | Save a running source sandbox's root disk as an immutable private image version; **the source sandbox requires `--shared-workspace=false`**. Saving again under the same name creates a new version. Without `--wait` it only reports acceptance (usually `creating`), so poll `image get` for the final state; `--wait` waits for `ready`, returns an error for `failed`/`deleted`, and keeps polling on `failed_cleanup` until timeout. `--idempotency-key` reuses the same save on retry. Returns `private_image_id`, `name`, `version`, `status`, etc. |
+| `delta-cli sandbox image list` | List the current user's own private images (including `description`, `version`, `status`, `size_bytes` and a `quota` summary; excludes deleted versions; only returns your own versions) |
+| `delta-cli sandbox image get <private_image_id>` | Show private image details/status (`pending`/`creating`/`verifying`/`ready`/`failed`/`failed_cleanup`/`deleting`/`deleted`); `failed` carries `error_code`/`error_message`, and `failed_cleanup` means the save failed while background resource cleanup is still retrying |
+| `delta-cli sandbox image delete <private_image_id>` | Delete a private image version; returns `PRIVATE_IMAGE_IN_USE` when used by an active sandbox and `PRIVATE_IMAGE_BUSY` while saving; on success cleans up snapshots and image registry artifacts and returns the quota |
 | `delta-cli sandbox recommend --cpu N --memory XGi [--gpu N] [--gpu-mem N]` | The recommendation may include `source`, `gpu_type` and `provider_label`. `estimated_price_per_hour` may be null; when a credit quote is present, read `credits` and `price_unit` together. |
-| `delta-cli sandbox create --image-name <image name> [--cpu N --memory XGi --gpu N] [--gpu-type <model>] [--gpu-mem N] [--max-life M] [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | Create a sandbox container; `--gpu` defaults to 0 (`--image` is the legacy alias; **`--idempotency-key`**: retrying with the same key replays the original sandbox instead of creating a second one, and a different request under the same key is rejected; the response carries `request_id`/`operation_status`/`replayed`; `--no-auto-cleanup` disables both the platform TTL and the server-side cleanup, so only an explicit kill/finish destroys it; `--shared-workspace` defaults to true: enables the shared workspace (seed/write-back determined at create time by probing for rclone in the image; skipped when absent, data not persistent across sandboxes); false skips seed/write-back, suited to fast tasks; `--ready-timeout` applies to all compute sources (default 600, range 10-1800) — raise it on a cold node fetching a large image for the first time to avoid `error_code=SandboxReadyTimeout`, and note it is unrelated to `--max-life` (lifetime); `--shm-size` / `--devices` were removed together with the server's shmSize/devices fields) |
+| `delta-cli sandbox create [--image-name <image name> \| --private-image-id <private image ID>] [--cpu N --memory XGi --gpu N] [--gpu-type <model>] [--gpu-mem N] [--max-life M] [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | Create a sandbox container; `--gpu` defaults to 0 (`--image` is the legacy alias; **`--idempotency-key`**: retrying with the same key replays the original sandbox instead of creating a second one, and a different request under the same key is rejected; the response carries `request_id`/`operation_status`/`replayed`; `--no-auto-cleanup` disables both the platform TTL and the server-side cleanup, so only an explicit kill/finish destroys it; `--shared-workspace` defaults to true: enables the shared workspace (seed/write-back determined at create time by probing for rclone in the image; skipped when absent, data not persistent across sandboxes); false skips seed/write-back, suited to fast tasks; `--ready-timeout` applies to all compute sources (default 600, range 10-1800) — raise it on a cold node fetching a large image for the first time to avoid `error_code=SandboxReadyTimeout`, and note it is unrelated to `--max-life` (lifetime); `--shm-size` / `--devices` were removed together with the server's shmSize/devices fields; `--private-image-id` creates a new instance from an immutable private image version, is mutually exclusive with `--image-name`/`--image`, uses a dedicated endpoint, and reports an explicit error on an older server that does not support it rather than falling back to a default image) |
 | `delta-cli sandbox extend <id> --max-life N` | **Dynamically extend** a running sandbox's max-life (N must exceed the elapsed lifetime and be ≤10080; the new expiry must be later than the current expiry — **extend-only, shortening is not accepted**; use `kill`/`finish` for an early reclaim; `--no-auto-cleanup` sandboxes need no renewal); without `--max-life` it queries the current lifecycle (elapsed/remaining/expiry); `status` output includes a `data.lifecycle` summary (elapsed/remaining/expiry; omitted when the lifecycle API is unavailable) |
 | `delta-cli sandbox connect <id>` | Connect to a sandbox |
 | `delta-cli sandbox status <id>` | Show sandbox status; returns `expires_at` / `reclaim_source`, and a finished sandbox stays queryable with `termination_reason` / `termination_remark` / `terminated_at` (e.g. `max_life_exceeded` / `platform_expired` (platform-side expiry) / `platform_failed` (Pod failure) / `platform_terminated` (other remote termination) / `platform_gone` (the remote object no longer exists) / `user_killed` / `user_finished`; the underlying k8s reason is in `termination_remark`) |
